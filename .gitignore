@@ -1,0 +1,15 @@
+# Python virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Environment variables and secrets
+.env
+
+# Testing cache
+.pytest_cache/
+
+# Simulation data (we'll selectively publish results later)
+data/
