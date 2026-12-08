@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import subprocess
 import sys
 
 import numpy as np
@@ -540,9 +541,27 @@ class TestPauseStepOnceZeroDtAndSnapshot:
             sim.run(True)
 
     def test_simulation_runs_headlessly_without_pygame(self) -> None:
-        sim = Simulation(SimulationConfig(initial_population=3, seed=3))
-        sim.run(2)
-        assert "pygame" not in sys.modules
+        code = (
+            "import sys; "
+            "import src.simulation.engine; "
+            "from src.simulation.engine import Simulation, SimulationConfig; "
+            "sim = Simulation(SimulationConfig(initial_population=3, seed=3)); "
+            "sim.run(2); "
+            "assert 'pygame' not in sys.modules, 'pygame must not be imported'"
+        )
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", code],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            pytest.fail(
+                "Headless simulation subprocess failed.\n"
+                f"stdout: {exc.stdout}\nstderr: {exc.stderr}"
+            )
+        assert result.returncode == 0
 
     def test_render_snapshot_is_immutable_and_isolated(self) -> None:
         sim = Simulation(SimulationConfig(initial_population=3, seed=9))
