@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import pygame
 import pytest
 
@@ -206,8 +207,10 @@ class TestWorldRenderer:
         # 1.05 * body_r is empty terrain (proving elongated oriented shape).
         nose_x = round(hx + 8.0)
         perp_y = round(hy - 9.0)
-        assert surface.get_at((nose_x, round(hy)))[:3] != DEFAULT_THEME.world_base_color
-        assert surface.get_at((round(hx), perp_y))[:3] == DEFAULT_THEME.world_base_color
+        nose_rgb = surface.get_at((nose_x, round(hy)))[:3]
+        perp_rgb = surface.get_at((round(hx), perp_y))[:3]
+        assert sum(abs(c - b) for c, b in zip(nose_rgb, DEFAULT_THEME.world_base_color)) > 40
+        assert max(abs(c - b) for c, b in zip(perp_rgb, DEFAULT_THEME.world_base_color)) <= 4
 
     def test_renderer_validation(self) -> None:
         with pytest.raises(TypeError):
@@ -229,3 +232,132 @@ class TestWorldRenderer:
             renderer.render(surf, "not snapshot", cam)  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             renderer.render(surf, snap, "not camera")  # type: ignore[arg-type]
+
+    def test_seeded_food_distribution_reproducibility_and_distinct_seeds(self) -> None:
+        cfg_a1 = SimulationConfig(initial_population=0, seed=101)
+        cfg_a2 = SimulationConfig(initial_population=0, seed=101)
+        cfg_b = SimulationConfig(initial_population=0, seed=202)
+
+        snap_a1 = Simulation(cfg_a1).get_render_snapshot()
+        snap_a2 = Simulation(cfg_a2).get_render_snapshot()
+        snap_b = Simulation(cfg_b).get_render_snapshot()
+
+        assert np.array_equal(snap_a1.resource_grid, snap_a2.resource_grid)
+        assert np.array_equal(snap_a1.capacity_grid, snap_a2.capacity_grid)
+        assert not np.array_equal(snap_a1.resource_grid, snap_b.resource_grid)
+
+        cam = Camera(320, 320)
+        cam.fit_world(*snap_a1.world_dimensions)
+
+        s_a1 = pygame.Surface((320, 320))
+        s_a2 = pygame.Surface((320, 320))
+        s_b = pygame.Surface((320, 320))
+
+        WorldRenderer().render(s_a1, snap_a1, cam)
+        WorldRenderer().render(s_a2, snap_a2, cam)
+        WorldRenderer().render(s_b, snap_b, cam)
+
+        assert pygame.image.tobytes(s_a1, "RGB") == pygame.image.tobytes(s_a2, "RGB")
+        assert pygame.image.tobytes(s_a1, "RGB") != pygame.image.tobytes(s_b, "RGB")
+
+    def test_resource_depletion_and_regeneration_visual_correspondence(self) -> None:
+        patch = FoodPatch(x=50.0, y=50.0, spread=12.0, peak_amount=10.0)
+        cfg = SimulationConfig(
+            world_width=100.0,
+            world_height=100.0,
+            initial_population=0,
+            num_patches=0,
+            baseline_capacity=0.0,
+            regeneration_rate=0.4,
+            seed=17,
+        )
+        sim = Simulation(cfg, patches=[patch])
+        renderer = WorldRenderer()
+        cam = Camera(300, 300)
+        cam.fit_world(100.0, 100.0)
+
+        surf_full = pygame.Surface((300, 300))
+        renderer.render(surf_full, sim.get_render_snapshot(), cam)
+        assert renderer.particle_rebuild_count == 1
+        assert renderer.particle_count > 0
+
+        # Deplete resources mechanically across the patch
+        consumed = sim.resources.consume(50.0, 50.0, 100_000.0, radius=25.0)
+        assert consumed > 0.0
+
+        surf_depleted = pygame.Surface((300, 300))
+        renderer.render(surf_depleted, sim.get_render_snapshot(), cam)
+
+        # Particle positions stay cached (not regenerated per depletion/regeneration)
+        assert renderer.particle_rebuild_count == 1
+
+        arr_full = pygame.surfarray.array3d(surf_full)
+        arr_depleted = pygame.surfarray.array3d(surf_depleted)
+        assert not np.array_equal(arr_full, arr_depleted)
+
+        # Sample patch core region around center
+        green_full = float(arr_full[110:190, 110:190, 1].mean())
+        green_depleted = float(arr_depleted[110:190, 110:190, 1].mean())
+        assert green_depleted < green_full - 15.0
+
+        # Regenerate mechanically back toward capacity
+        for _ in range(60):
+            sim.step()
+
+        surf_regen = pygame.Surface((300, 300))
+        renderer.render(surf_regen, sim.get_render_snapshot(), cam)
+        assert renderer.particle_rebuild_count == 1
+
+        arr_regen = pygame.surfarray.array3d(surf_regen)
+        green_regen = float(arr_regen[110:190, 110:190, 1].mean())
+        assert green_regen > green_depleted + 15.0
+
+    def test_particle_placement_is_deterministic_across_renderers(self) -> None:
+        sim = Simulation(SimulationConfig(initial_population=0, seed=55))
+        snap = sim.get_render_snapshot()
+        cam = Camera(300, 300)
+        cam.fit_world(*snap.world_dimensions)
+
+        r1 = WorldRenderer()
+        r2 = WorldRenderer()
+        s1 = pygame.Surface((300, 300))
+        s2 = pygame.Surface((300, 300))
+
+        r1.render(s1, snap, cam)
+        r2.render(s2, snap, cam)
+
+        assert r1.particle_count > 0
+        assert r1.particle_count == r2.particle_count
+        assert r1.particle_rebuild_count == 1
+        assert r2.particle_rebuild_count == 1
+        assert pygame.image.tobytes(s1, "RGB") == pygame.image.tobytes(s2, "RGB")
+
+    def test_terrain_cache_rebuilds_on_accumulated_gradual_resource_changes(self) -> None:
+        cfg = SimulationConfig(
+            world_width=100.0,
+            world_height=100.0,
+            cell_size=2.0,
+            initial_population=0,
+            num_patches=0,
+            baseline_capacity=5.0,
+            regeneration_rate=0.0,
+            seed=9,
+        )
+        sim = Simulation(cfg, patches=())
+        renderer = WorldRenderer(resource_change_threshold=0.5)
+        cam = Camera(200, 200)
+        cam.fit_world(100.0, 100.0)
+        surf = pygame.Surface((200, 200))
+
+        renderer.render(surf, sim.get_render_snapshot(), cam)
+        assert renderer.terrain_rebuild_count == 1
+
+        # Consume 0.2 (< threshold 0.5) in 30 distinct cells so max_diff <= 0.2
+        # while total_diff == 6.0 > threshold * 10.0 (5.0).
+        for idx in range(30):
+            x = 5.0 + (idx % 10) * 8.0
+            y = 5.0 + (idx // 10) * 8.0
+            sim.resources.consume(x, y, 0.2)
+
+        renderer.render(surf, sim.get_render_snapshot(), cam)
+        assert renderer.terrain_rebuild_count == 2

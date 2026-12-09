@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from numbers import Real
+import zlib
 
 import numpy as np
 from numpy.typing import NDArray
@@ -36,7 +37,7 @@ def _validate_non_negative(value: float, name: str) -> float:
 
 
 class WorldRenderer:
-    """Stateless-simulation renderer for terrain, patches, and organic creatures.
+    """Read-only procedural renderer for terrain, food particles, and creatures.
 
     Consumes immutable ``RenderSnapshot`` objects and maps coordinates via a
     ``Camera`` without ever mutating ``Simulation``, ``Population``,
@@ -47,15 +48,16 @@ class WorldRenderer:
         self,
         theme: Theme = DEFAULT_THEME,
         *,
-        resource_change_threshold: float = 0.25,
+        resource_change_threshold: float = 0.1,
         max_capacity_hint: float | None = None,
     ) -> None:
         """Initialize the world renderer.
 
         Args:
             theme: Visual palette and creature sizing configuration.
-            resource_change_threshold: Minimum max-cell absolute resource delta
-                required to rebuild the cached terrain surface (>= 0).
+            resource_change_threshold: Minimum max-cell delta (or one-tenth of
+                total-grid delta) required to rebuild the cached terrain surface
+                (>= 0).
             max_capacity_hint: Optional positive capacity reference used for
                 consistent vegetation color normalization.
         """
@@ -81,10 +83,28 @@ class WorldRenderer:
         self._resource_change_threshold: float = threshold
         self._max_capacity_hint: float | None = cap_hint
 
+        # Cached terrain state
         self._cached_base_surface: pygame.Surface | None = None
         self._cached_resources: NDArray[np.float64] | None = None
         self._cached_capacity: NDArray[np.float64] | None = None
+        self._terrain_noise: NDArray[np.float64] | None = None
         self._terrain_rebuild_count: int = 0
+
+        # Deterministic cached particle field derived from capacity_grid
+        self._particle_capacity: NDArray[np.float64] | None = None
+        self._particle_world_dims: tuple[float, float] | None = None
+        self._p_rows: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._p_cols: NDArray[np.intp] = np.empty(0, dtype=np.intp)
+        self._p_x: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._p_y: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._p_caps: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._p_cap_norm: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._p_thresholds: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._p_sizes: NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        self._p_base_rgb: NDArray[np.float64] = np.empty(
+            (0, 3), dtype=np.float64
+        )
+        self._particle_rebuild_count: int = 0
 
     @property
     def theme(self) -> Theme:
@@ -96,11 +116,23 @@ class WorldRenderer:
         """Return the total number of times the terrain surface was rebuilt."""
         return self._terrain_rebuild_count
 
+    @property
+    def particle_rebuild_count(self) -> int:
+        """Return how many times the deterministic particle layout was built."""
+        return self._particle_rebuild_count
+
+    @property
+    def particle_count(self) -> int:
+        """Return the number of deterministic visual food particles."""
+        return int(self._p_x.size)
+
     def clear_cache(self) -> None:
-        """Invalidate cached terrain surfaces so the next frame rebuilds."""
+        """Invalidate cached terrain surfaces and particle layout."""
         self._cached_base_surface = None
         self._cached_resources = None
         self._cached_capacity = None
+        self._particle_capacity = None
+        self._particle_world_dims = None
 
     def render(
         self,
@@ -126,8 +158,42 @@ class WorldRenderer:
 
         surface.fill(self._theme.background_color)
         self._render_terrain(surface, snapshot, camera)
+        self._render_particles(surface, snapshot, camera)
         self._render_world_border(surface, snapshot.world_dimensions, camera)
         self._render_organisms(surface, snapshot.organisms, camera)
+
+    def _ensure_terrain_noise(
+        self, rows: int, cols: int
+    ) -> NDArray[np.float64]:
+        if (
+            self._terrain_noise is not None
+            and self._terrain_noise.shape == (rows, cols)
+        ):
+            return self._terrain_noise
+
+        seed = ((rows * 100003) ^ (cols * 19997)) & 0xFFFFFFFF
+        rng = np.random.default_rng(seed)
+        fine = rng.uniform(-1.0, 1.0, size=(rows, cols))
+        coarse_raw = rng.uniform(-1.0, 1.0, size=(rows, cols))
+
+        # 3x3 smoothed noise for subtle organic terrain blotches
+        padded = np.pad(coarse_raw, 1, mode="edge")
+        coarse = (
+            padded[:-2, :-2]
+            + padded[:-2, 1:-1]
+            + padded[:-2, 2:]
+            + padded[1:-1, :-2]
+            + padded[1:-1, 1:-1]
+            + padded[1:-1, 2:]
+            + padded[2:, :-2]
+            + padded[2:, 1:-1]
+            + padded[2:, 2:]
+        ) / 9.0
+
+        noise = 0.35 * fine + 0.65 * coarse
+        max_abs = max(float(np.max(np.abs(noise))), 1e-6)
+        self._terrain_noise = noise / max_abs
+        return self._terrain_noise
 
     def _ensure_terrain_surface(
         self, snapshot: RenderSnapshot
@@ -147,8 +213,13 @@ class WorldRenderer:
             if self._resource_change_threshold == 0.0:
                 needs_rebuild = not np.array_equal(res, self._cached_resources)
             else:
-                max_diff = float(np.max(np.abs(res - self._cached_resources)))
-                needs_rebuild = max_diff > self._resource_change_threshold
+                diff = np.abs(res - self._cached_resources)
+                max_diff = float(np.max(diff))
+                total_diff = float(np.sum(diff))
+                needs_rebuild = (
+                    max_diff > self._resource_change_threshold
+                    or total_diff > self._resource_change_threshold * 10.0
+                )
 
         if needs_rebuild:
             self._cached_base_surface = self._build_terrain_surface(res, cap)
@@ -168,6 +239,9 @@ class WorldRenderer:
         if resource_grid.size == 0 or capacity_grid.size == 0:
             return pygame.Surface((1, 1))
 
+        rows, cols = resource_grid.shape
+        noise = self._ensure_terrain_noise(rows, cols)
+
         ref_max = (
             self._max_capacity_hint
             if self._max_capacity_hint is not None
@@ -176,8 +250,9 @@ class WorldRenderer:
 
         cap_norm = np.clip(capacity_grid / ref_max, 0.0, 1.0)
         res_norm = np.clip(resource_grid / ref_max, 0.0, 1.0)
-        # Perceptual lift so moderate vegetation patches read clearly
-        res_vis = np.sqrt(res_norm)
+        # Organic edge variation keeps patches natural without hiding zero depletion
+        organic_mod = 1.0 + 0.14 * noise
+        res_vis = np.clip(np.sqrt(res_norm) * organic_mod, 0.0, 1.0)
 
         base_rgb = np.array(self._theme.world_base_color, dtype=np.float64)
         cap_rgb = np.array(self._theme.capacity_tint_color, dtype=np.float64)
@@ -185,11 +260,12 @@ class WorldRenderer:
         mid_rgb = np.array(self._theme.resource_mid_color, dtype=np.float64)
         high_rgb = np.array(self._theme.resource_high_color, dtype=np.float64)
 
-        # Base soil + faint capacity bed tint
-        cap_blend = cap_norm[..., None] * 0.65
-        rgb = base_rgb * (1.0 - cap_blend) + cap_rgb * cap_blend
+        # Subtle natural variation on barren earth + faint capacity bed tint
+        soil_rgb = base_rgb + noise[..., None] * 2.5
+        cap_blend = np.clip(cap_norm * (0.65 + 0.1 * noise), 0.0, 0.72)[..., None]
+        rgb = soil_rgb * (1.0 - cap_blend) + cap_rgb * cap_blend
 
-        # Two-segment gradient for active food density
+        # Two-segment gradient for active vegetation density
         low_t = np.clip(res_vis * 2.0, 0.0, 1.0)[..., None]
         high_t = np.clip((res_vis - 0.5) * 2.0, 0.0, 1.0)[..., None]
         veg_low_mid = low_rgb * (1.0 - low_t) + mid_rgb * low_t
@@ -199,7 +275,7 @@ class WorldRenderer:
             mid_rgb * (1.0 - high_t) + high_rgb * high_t,
         )
 
-        veg_alpha = np.clip(res_vis * 0.92, 0.0, 0.92)[..., None]
+        veg_alpha = np.clip(res_vis * 0.88, 0.0, 0.88)[..., None]
         rgb = rgb * (1.0 - veg_alpha) + veg_rgb * veg_alpha
 
         # Flip row axis so Y-up row=0 sits at the bottom of Pygame's Y-down surface,
@@ -207,6 +283,128 @@ class WorldRenderer:
         rgb_u8 = np.clip(np.rint(rgb), 0, 255).astype(np.uint8)
         surf_array = np.ascontiguousarray(rgb_u8[::-1, :, :].transpose(1, 0, 2))
         return pygame.surfarray.make_surface(surf_array)
+
+    def _ensure_particles(self, snapshot: RenderSnapshot) -> None:
+        cap = snapshot.capacity_grid
+        dims = snapshot.world_dimensions
+        if (
+            self._particle_capacity is not None
+            and self._particle_world_dims == dims
+            and self._particle_capacity.shape == cap.shape
+            and np.array_equal(cap, self._particle_capacity)
+        ):
+            return
+
+        self._build_particle_field(cap, dims)
+        self._particle_capacity = cap
+        self._particle_world_dims = dims
+        self._particle_rebuild_count += 1
+
+    def _build_particle_field(
+        self,
+        capacity_grid: NDArray[np.float64],
+        world_dimensions: tuple[float, float],
+    ) -> None:
+        """Deterministically place vegetation/food particles from capacity_grid."""
+        rows, cols = capacity_grid.shape
+        world_w, world_h = world_dimensions
+        if rows == 0 or cols == 0 or capacity_grid.size == 0:
+            self._p_rows = np.empty(0, dtype=np.intp)
+            self._p_cols = np.empty(0, dtype=np.intp)
+            self._p_x = np.empty(0, dtype=np.float64)
+            self._p_y = np.empty(0, dtype=np.float64)
+            self._p_caps = np.empty(0, dtype=np.float64)
+            self._p_cap_norm = np.empty(0, dtype=np.float64)
+            self._p_thresholds = np.empty(0, dtype=np.float64)
+            self._p_sizes = np.empty(0, dtype=np.float64)
+            self._p_base_rgb = np.empty((0, 3), dtype=np.float64)
+            return
+
+        ref_max = (
+            self._max_capacity_hint
+            if self._max_capacity_hint is not None
+            else max(float(capacity_grid.max()), 1.0)
+        )
+        cap_norm = np.clip(capacity_grid / ref_max, 0.0, 1.0)
+
+        cap_crc = zlib.crc32(
+            np.ascontiguousarray(capacity_grid, dtype=np.float64).tobytes()
+        )
+        ss = np.random.SeedSequence(
+            [
+                cap_crc,
+                rows,
+                cols,
+                int(round(world_w * 100.0)),
+                int(round(world_h * 100.0)),
+            ]
+        )
+        rng = np.random.default_rng(ss)
+
+        # Select candidate cells and assign organic cluster counts
+        rich_mask = cap_norm >= 0.03
+        sparse_mask = (cap_norm >= 0.005) & (~rich_mask)
+
+        counts = np.zeros((rows, cols), dtype=np.int32)
+        u_rich = rng.random(size=(rows, cols))
+        u_rich_2 = rng.random(size=(rows, cols))
+        counts[rich_mask] = (
+            1
+            + (u_rich[rich_mask] < cap_norm[rich_mask]).astype(np.int32)
+            + (u_rich_2[rich_mask] < 0.6 * cap_norm[rich_mask]).astype(np.int32)
+        )
+        u_sparse = rng.random(size=(rows, cols))
+        counts[sparse_mask] = (u_sparse[sparse_mask] < 0.12).astype(np.int32)
+
+        r_nz, c_nz = np.nonzero(counts)
+        if r_nz.size == 0:
+            self._p_rows = np.empty(0, dtype=np.intp)
+            self._p_cols = np.empty(0, dtype=np.intp)
+            self._p_x = np.empty(0, dtype=np.float64)
+            self._p_y = np.empty(0, dtype=np.float64)
+            self._p_caps = np.empty(0, dtype=np.float64)
+            self._p_cap_norm = np.empty(0, dtype=np.float64)
+            self._p_thresholds = np.empty(0, dtype=np.float64)
+            self._p_sizes = np.empty(0, dtype=np.float64)
+            self._p_base_rgb = np.empty((0, 3), dtype=np.float64)
+            return
+
+        rep = counts[r_nz, c_nz]
+        p_rows = np.repeat(r_nz, rep)
+        p_cols = np.repeat(c_nz, rep)
+        total = p_rows.size
+
+        cell_w = world_w / cols
+        cell_h = world_h / rows
+        self._p_rows = p_rows
+        self._p_cols = p_cols
+        self._p_x = (p_cols + rng.uniform(0.08, 0.92, size=total)) * cell_w
+        self._p_y = (p_rows + rng.uniform(0.08, 0.92, size=total)) * cell_h
+        self._p_caps = np.maximum(capacity_grid[p_rows, p_cols], 1e-12)
+        self._p_cap_norm = cap_norm[p_rows, p_cols]
+        self._p_thresholds = rng.uniform(0.04, 0.86, size=total)
+
+        cell_scale = min(cell_w, cell_h)
+        self._p_sizes = (
+            rng.uniform(0.11, 0.28, size=total)
+            * cell_scale
+            * (0.65 + 0.45 * self._p_cap_norm)
+        )
+
+        # Precompute botanical hue variation per particle
+        hue_t = rng.uniform(0.0, 1.0, size=total)
+        p_low = np.array(self._theme.particle_low_color, dtype=np.float64)
+        p_mid = np.array(self._theme.particle_mid_color, dtype=np.float64)
+        p_high = np.array(self._theme.particle_high_color, dtype=np.float64)
+        low_part = p_low + (p_mid - p_low) * np.clip(hue_t * 2.0, 0.0, 1.0)[
+            ..., None
+        ]
+        high_part = p_mid + (p_high - p_mid) * np.clip(
+            (hue_t - 0.5) * 2.0, 0.0, 1.0
+        )[..., None]
+        self._p_base_rgb = np.where(
+            hue_t[..., None] <= 0.5, low_part, high_part
+        )
 
     def _render_terrain(
         self,
@@ -260,6 +458,87 @@ class WorldRenderer:
         sub_surface = base_surface.subsurface(sub_rect)
         scaled = pygame.transform.smoothscale(sub_surface, (dest_w, dest_h))
         surface.blit(scaled, (dest_x, dest_y))
+
+    def _render_particles(
+        self,
+        surface: pygame.Surface,
+        snapshot: RenderSnapshot,
+        camera: Camera,
+    ) -> None:
+        """Render deterministic vegetation/food particles driven by resource_grid."""
+        self._ensure_particles(snapshot)
+        if self._p_x.size == 0:
+            return
+
+        res = snapshot.resource_grid
+        if res.shape != snapshot.capacity_grid.shape or res.size == 0:
+            return
+
+        res_vals = res[self._p_rows, self._p_cols]
+        fill_ratios = res_vals / self._p_caps
+        active = fill_ratios > self._p_thresholds
+        if not np.any(active):
+            return
+
+        vw, vh = surface.get_size()
+        zoom = camera.zoom
+        cx, cy = camera.center
+
+        sx_active = vw * 0.5 + (self._p_x[active] - cx) * zoom
+        sy_active = vh * 0.5 - (self._p_y[active] - cy) * zoom
+
+        margin = max(4.0, zoom * 0.6)
+        in_view = (
+            (sx_active >= -margin)
+            & (sx_active <= vw + margin)
+            & (sy_active >= -margin)
+            & (sy_active <= vh + margin)
+        )
+        if not np.any(in_view):
+            return
+
+        sx_vis = sx_active[in_view]
+        sy_vis = sy_active[in_view]
+
+        thresh_active = self._p_thresholds[active][in_view]
+        fill_vis = np.clip(fill_ratios[active][in_view], 0.0, 1.0)
+        vis_strength = np.clip(
+            (fill_vis - thresh_active) / np.maximum(1.0 - thresh_active, 1e-6),
+            0.0,
+            1.0,
+        )
+        cap_vis = self._p_cap_norm[active][in_view]
+        radii = np.maximum(
+            1.0,
+            self._p_sizes[active][in_view] * zoom * (0.45 + 0.55 * vis_strength),
+        )
+
+        # Modulate particle brightness from underlying soil/vegetation tone
+        bg_rgb = np.array(self._theme.resource_low_color, dtype=np.float64)
+        glow_rgb = np.array(self._theme.particle_glow_color, dtype=np.float64)
+        base_rgb = self._p_base_rgb[active][in_view]
+
+        brightness = (0.32 + 0.68 * vis_strength) * (0.45 + 0.55 * cap_vis)
+        brightness = np.clip(brightness, 0.18, 1.0)[..., None]
+        core_colors = np.clip(
+            np.rint(bg_rgb * (1.0 - brightness) + base_rgb * brightness), 0, 255
+        ).astype(np.uint8)
+        halo_colors = np.clip(
+            np.rint(bg_rgb * 0.55 + glow_rgb * (0.45 * brightness)), 0, 255
+        ).astype(np.uint8)
+
+        sx_list = np.rint(sx_vis).astype(np.int32).tolist()
+        sy_list = np.rint(sy_vis).astype(np.int32).tolist()
+        r_list = np.rint(radii).astype(np.int32).tolist()
+        c_list = [tuple(rgb) for rgb in core_colors.tolist()]
+        h_list = [tuple(rgb) for rgb in halo_colors.tolist()]
+
+        for px, py, pr, core_c, halo_c in zip(
+            sx_list, sy_list, r_list, c_list, h_list, strict=True
+        ):
+            if pr >= 2:
+                pygame.draw.circle(surface, halo_c, (px, py), pr + 1)
+            pygame.draw.circle(surface, core_c, (px, py), max(1, pr))
 
     def _render_world_border(
         self,
