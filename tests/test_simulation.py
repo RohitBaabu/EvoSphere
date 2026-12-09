@@ -592,3 +592,32 @@ class TestPauseStepOnceZeroDtAndSnapshot:
             snap.paused = True  # type: ignore[misc]
         with pytest.raises(AttributeError):
             snap.organisms[0].x = 0.0  # type: ignore[misc]
+
+    def test_record_history_disabled_matches_metrics_and_survives_reset(self) -> None:
+        with pytest.raises(TypeError):
+            Simulation(SimulationConfig(seed=1), record_history="yes")  # type: ignore[arg-type]
+
+        cfg = SimulationConfig(initial_population=8, seed=123)
+        sim_recorded = Simulation(cfg, record_history=True)
+        sim_unrecorded = Simulation(cfg, record_history=False)
+
+        assert sim_recorded.record_history is True
+        assert sim_unrecorded.record_history is False
+
+        stats_rec = sim_recorded.run(10)
+        stats_unrec = sim_unrecorded.run(10)
+
+        assert stats_unrec == stats_rec
+        assert len(sim_recorded.history) == 10
+        assert len(sim_recorded.population.history) == 10
+        assert sim_unrecorded.history == ()
+        assert sim_unrecorded.population.history == ()
+        assert sim_unrecorded.snapshot() == sim_recorded.snapshot()
+
+        sim_unrecorded.reset()
+        assert sim_unrecorded.record_history is False
+        assert sim_unrecorded.population.record_history is False
+        sim_unrecorded.run(5)
+        assert sim_unrecorded.history == ()
+        assert sim_unrecorded.population.history == ()
+        assert sim_unrecorded.step_count == 5

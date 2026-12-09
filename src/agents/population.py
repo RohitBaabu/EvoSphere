@@ -95,6 +95,7 @@ class Population:
         max_population: int | None = None,
         id_allocator: OrganismIDAllocator | None = None,
         rng: np.random.Generator | None = None,
+        record_history: bool = True,
     ) -> None:
         """Initialize an empty ``Population``.
 
@@ -106,6 +107,8 @@ class Population:
             rng: Optional ``numpy.random.Generator`` used to randomize organism
                 processing and reproduction order reproducibly. When ``None``,
                 deterministic insertion order is preserved.
+            record_history: Whether to append each positive-dt step's
+                ``PopulationStats`` to in-memory ``history`` (defaults to ``True``).
 
         Raises:
             TypeError: If arguments have invalid types.
@@ -133,10 +136,15 @@ class Population:
                 "rng must be a numpy.random.Generator or None, "
                 f"got {type(rng).__name__}."
             )
+        if not isinstance(record_history, bool):
+            raise TypeError(
+                f"record_history must be a bool, got {type(record_history).__name__}."
+            )
 
         self._max_population: int | None = resolved_max
         self._id_allocator: OrganismIDAllocator = allocator
         self._rng: np.random.Generator | None = rng
+        self._record_history: bool = record_history
         self._organisms: dict[int, Organism] = {}
         self._seen_ids: set[int] = set()
         self._total_births: int = 0
@@ -163,6 +171,11 @@ class Population:
     def rng(self) -> np.random.Generator | None:
         """Return the optional ``numpy.random.Generator`` used for ordering."""
         return self._rng
+
+    @property
+    def record_history(self) -> bool:
+        """Return whether per-step statistics are retained in ``history``."""
+        return self._record_history
 
     @property
     def organisms(self) -> tuple[Organism, ...]:
@@ -428,7 +441,8 @@ class Population:
             dead_ids=tuple(org.id for org in dead),
             birth_lineage=tuple(lineage),
         )
-        self._history.append(stats)
+        if self._record_history:
+            self._history.append(stats)
         return stats
 
     def snapshot(self) -> PopulationStats:

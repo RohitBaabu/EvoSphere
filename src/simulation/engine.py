@@ -256,6 +256,7 @@ class Simulation:
         *,
         controller: BehaviorController | None = None,
         patches: Sequence[FoodPatch] | None = None,
+        record_history: bool = True,
     ) -> None:
         """Initialize the simulation engine and its subsystems.
 
@@ -265,10 +266,13 @@ class Simulation:
                 to a ``RandomController`` fed by a dedicated spawned RNG stream.
             patches: Optional explicit ``FoodPatch`` sequence overriding random
                 patch generation across initialization and ``reset()``.
+            record_history: Whether to retain per-step ``SimulationStats`` and
+                ``PopulationStats`` in memory (defaults to ``True``). Set
+                ``False`` for long headless runs using external CSV streaming.
 
         Raises:
-            TypeError: If ``config``, ``controller``, or ``patches`` has an
-                invalid type.
+            TypeError: If ``config``, ``controller``, ``patches``, or
+                ``record_history`` has an invalid type.
             ValueError: If configuration or patch parameters are invalid.
         """
         if config is None:
@@ -301,9 +305,15 @@ class Simulation:
         else:
             resolved_patches = None
 
+        if not isinstance(record_history, bool):
+            raise TypeError(
+                f"record_history must be a bool, got {type(record_history).__name__}."
+            )
+
         self._config: SimulationConfig = resolved_config
         self._seed: int | None = resolved_config.seed
         self._explicit_patches: tuple[FoodPatch, ...] | None = resolved_patches
+        self._record_history: bool = record_history
         self._owns_controller: bool = controller is None
         self._controller: BehaviorController = (
             RandomController() if controller is None else controller
@@ -368,6 +378,11 @@ class Simulation:
     def paused(self) -> bool:
         """Return whether the simulation is currently paused."""
         return self._paused
+
+    @property
+    def record_history(self) -> bool:
+        """Return whether per-step statistics are retained in ``history``."""
+        return self._record_history
 
     @property
     def history(self) -> tuple[SimulationStats, ...]:
@@ -533,6 +548,7 @@ class Simulation:
         self._population = Population(
             max_population=cfg.max_population,
             rng=self._population_rng,
+            record_history=self._record_history,
         )
 
         if cfg.initial_population > 0:
@@ -616,5 +632,6 @@ class Simulation:
             total_resources=self._resources.total_resources,
             total_capacity=self._resources.total_capacity,
         )
-        self._history.append(stats)
+        if self._record_history:
+            self._history.append(stats)
         return stats

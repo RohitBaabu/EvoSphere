@@ -400,3 +400,30 @@ class TestPopulationStepAndStatistics:
             pop.step(world, resources, actions={org.id: (0.0, -1.0)})
         assert pop.time == 0.0
         assert len(pop.history) == 0
+
+    def test_record_history_disabled_avoids_memory_accumulation(self) -> None:
+        with pytest.raises(TypeError):
+            Population(record_history=1)  # type: ignore[arg-type]
+
+        world = World()
+        res_with = ResourceSystem(world, patches=[], baseline_capacity=10.0)
+        res_without = ResourceSystem(world, patches=[], baseline_capacity=10.0)
+
+        pop_with = Population(record_history=True)
+        pop_without = Population(record_history=False)
+        assert pop_with.record_history is True
+        assert pop_without.record_history is False
+
+        cfg = OrganismConfig(reproduction_threshold=45.0, basal_metabolism=1.0)
+        pop_with.create_organism(50.0, 50.0, energy=50.0, config=cfg)
+        pop_without.create_organism(50.0, 50.0, energy=50.0, config=cfg)
+
+        stats_with = [pop_with.step(world, res_with, dt=1.0) for _ in range(5)]
+        stats_without = [pop_without.step(world, res_without, dt=1.0) for _ in range(5)]
+
+        assert stats_without == stats_with
+        assert len(pop_with.history) == 5
+        assert pop_without.history == ()
+        assert pop_without.time == pop_with.time
+        assert pop_without.total_births == pop_with.total_births
+        assert pop_without.total_deaths == pop_with.total_deaths

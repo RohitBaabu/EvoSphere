@@ -13,3 +13,5 @@ __pycache__/
 
 # Simulation data (we'll selectively publish results later)
 data/
+# Generated experiment outputs
+experiments/
